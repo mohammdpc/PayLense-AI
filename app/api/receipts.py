@@ -1,10 +1,9 @@
 """One-app receipt lifecycle: extraction -> review -> normalization -> confirmed analytics."""
 import hashlib
 import json
-import re
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Annotated, Literal
+from typing import Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -223,6 +222,24 @@ def retry_conversion(receipt_id: int, user_id: int = Depends(current_user)):
             fx = historical_egp_rate(row["currency"], date.fromisoformat(row["receipt_date"]))
         except ExchangeRateUnavailable as exc:
             raise HTTPException(503, str(exc)) from exc
+        # Recheck duplicates: another pending foreign receipt may have been confirmed
+        # while this one was waiting for exchange rates.
+        duplicate = connection.execute(
+            """SELECT id FROM receipts WHERE user_id=? AND id<>?
+               AND review_status='confirmed'
+               AND (image_hash=? OR
+                 (receipt_date=? AND lower(merchant)=lower(?) AND total=? AND currency=?))
+               LIMIT 1""",
+            (user_id, receipt_id, row["image_hash"], row["receipt_date"],
+             row["merchant"], row["total"], row["currency"]),
+        ).fetchone()
+        if duplicate:
+            connection.execute(
+                "UPDATE receipts SET review_status='pending_reconciliation' WHERE id=?",
+                (receipt_id,),
+            )
+            return {"id": receipt_id, "status": "pending_reconciliation",
+                    "possible_duplicate_id": duplicate["id"], "requires_review": True}
         amount = money(Decimal(row["total"]) * Decimal(fx["rate"]))
         connection.execute(
             """UPDATE receipts SET review_status='confirmed',reporting_amount=?,
@@ -232,8 +249,3 @@ def retry_conversion(receipt_id: int, user_id: int = Depends(current_user)):
     return {"id": receipt_id, "status": "confirmed", "reporting_amount": amount,
             "reporting_currency": "EGP", "exchange_rate": fx["rate"],
             "exchange_rate_date": fx["date"], "exchange_rate_source": fx["source"]}
-
-
-@router.get("/reports/monthly", include_in_schema=False)
-def unused():
-    return None
