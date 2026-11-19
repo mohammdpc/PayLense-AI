@@ -1,34 +1,38 @@
-# PayLense AI — EasyPay AI Service
+# PayLense AI — AI receipt extraction service for EasyPay
 
-Receipt image understanding and category suggestions for the EasyPay application. This is the actual AI service, developed and tested incrementally. It does **not** initiate transactions or save expenses. The EasyPay backend owns authentication of end users, category IDs, receipt confirmation, duplicate detection, persistence, and monthly report calculations.
+The repository owns **AI functionality only**: image normalization, Gemini extraction, category suggestions, warnings, and an authenticated integration API. EasyPay owns users, category CRUD and storage, corrections/approval, expense records, conversion and financial reporting. Both components are features of the same EasyPay application, not separate consumer apps.
 
-## Setup (Python 3.11+)
+## Setup
 
 ```powershell
 python -m pip install -r requirements-dev.txt
-Copy-Item .env.example .env
-# Edit .env: set GEMINI_API_KEY, SERVICE_API_KEY, and CATEGORIES_JSON.
+# Keep your existing .env, but remove CATEGORIES_JSON and rotate any disclosed secrets.
 python -m uvicorn app.main:app --reload
 python -m pytest -q
 ```
 
-API documentation: http://127.0.0.1:8000/docs
+Swagger: http://127.0.0.1:8000/docs
 
-## Receipt extraction API
+## Trusted backend category contract
 
-`POST /v1/receipts/extract` accepts only **multipart/form-data** with the `image` file. The trusted EasyPay backend must send the `X-Service-Token` header matching `SERVICE_API_KEY`. Set a long random token in your local `.env`, which is ignored by Git. **Do not ship this service token to browsers or mobile apps.** The AI service must be network-restricted to the backend in deployment, use TLS, and apply gateway rate limiting.
+`POST /v1/receipts/extract` uses `multipart/form-data`:
 
-For local Swagger testing, click **Authorize** if available or supply `X-Service-Token` in the endpoint's header field, upload the image, and Execute. There is **no categories form field** anymore.
+- `image`: JPEG, PNG or WebP receipt image.
+- `categories`: JSON array of `{"id": integer, "name": string}` entries taken from the **authenticated user's authorized active categories in EasyPay**.
+- `X-Service-Token`: secret shared by the EasyPay backend and this private AI service.
 
-Example PowerShell call:
+The backend must determine user identity and allowed categories; never forward arbitrary category JSON submitted by the mobile/web user. Keep this service on a private network, with TLS and gateway rate limiting. A shared service token authenticates the calling backend but does **not** identify end users.
+
+Example with a local test image:
 
 ```powershell
-curl.exe -X POST "http://127.0.0.1:8000/v1/receipts/extract" -H "X-Service-Token: YOUR_LOCAL_SERVICE_TOKEN" -F "image=@C:\path\receipt.jpg"
+curl.exe -X POST "http://127.0.0.1:8000/v1/receipts/extract" `
+  -H "X-Service-Token: YOUR_NEW_SERVICE_TOKEN" `
+  -F "image=@C:\path\receipt.jpg" `
+  -F 'categories=[{"id":1,"name":"Groceries"},{"id":12,"name":"University"},{"id":14,"name":"Subscriptions"}]'
 ```
 
-The category names are read from the server-controlled `CATEGORIES_JSON` setting. For now copy the exact approved values from EasyPay's database `Categories` table; before backend deployment, replace the static configuration source with an authenticated backend category-catalog adapter, preserving this API contract. Invalid/missing catalog configuration fails closed (503).
-
-Example response (illustrative):
+Example response (illustrative only):
 
 ```json
 {
@@ -38,25 +42,19 @@ Example response (illustrative):
     "currency": "EGP",
     "date": "2021-09-17",
     "suggested_category": "Groceries",
+    "document_type": "receipt",
     "confidence": null
   },
+  "suggested_category_id": 1,
   "requires_review": true,
   "warnings": []
 }
 ```
 
-Unknown data should be null; the LLM is not permitted to invent confidence scores. The user **must review extracted information** before EasyPay records spending. For refunds or credit notes, the backend must identify and reconcile the document type before including it in monthly spending reports.
+## Responsibility boundaries
 
-## Project boundaries
+Gemini does not convert foreign currency, execute transactions, save expenses, calculate reports or assign uncalibrated confidence scores. AI validation warns about missing fields, foreign currencies, future dates and non-expense documents. The EasyPay backend must check duplicates against its ledger, verify historical FX rates, reconcile card settlements, obtain user confirmation and exclude unresolved records from monthly aggregates.
 
-- `app/api/`: authenticated HTTP upload boundary and input validation
-- `app/core/`: server configuration and secrets
-- `app/models/`: strict extraction contracts
-- `app/services/`: Gemini integration, prompt and structured parsing
-- `app/utils/`: image validation and normalization
-- `tests/`: automated unit and HTTP contract tests (no real Gemini requests)
-- `docs/`: integration and evaluation constraints
+The category provider is an adapter: `CategoryProvider` and `BackendProvidedCategoryProvider` process authorized per-request categories, while `InMemoryCategoryProvider` supports isolated tests. The service holds no category database and the Gemini prompt cannot invent category IDs.
 
-## Operational requirements
-
-Protect the service using private networking, TLS, centrally managed secrets and API-gateway rate limits. Do not log receipt contents or service tokens. Explicitly review data-processing terms and obtain appropriate consent before transmitting financial documents to hosted providers. Evaluate extraction on a multilingual, representative receipt dataset before claiming production accuracy. A live Gemini call requires a valid API key and a model available to your account.
+Do not upload real financial documents to a third-party API without appropriate consent and a suitable data-processing arrangement.
