@@ -1,26 +1,22 @@
-# Integration and evaluation notes
+# AI receipt integration contract
 
-## Agreed scope
+## Agreed responsibility boundary
 
-Receipt extraction returns merchant, total, currency, date, suggested category, and confidence (null until calibrated). Item-level extraction is out of scope. Monthly category aggregates and totals are computed by backend SQL/application code, not LLMs.
+The AI extracts merchant, total, currency, date, and category suggestion; no item-level extraction. Confidence stays null until an independent calibrated scoring method exists. The EasyPay backend must authenticate end users, own authoritative Categories IDs, confirm/correct extracted values, detect double-counted transactions, reconcile credit notes/refunds, persist confirmed receipts, and calculate monthly aggregates using deterministic code.
 
-## Ownership
+## API
 
-AI service extracts and proposes metadata only. Backend owns user authentication, the official category catalogue, recording corrected/confirmed expenses, transaction reconciliation, and monthly analytics. No AI-initiated transfers.
+`POST /v1/receipts/extract`: multipart image upload; server-to-server `X-Service-Token`; categories are read from trusted service configuration rather than user input. Server config requires `SERVICE_API_KEY` and `CATEGORIES_JSON`. On future integration, the catalog loader can read from the authenticated EasyPay backend, retaining the same extraction contract.
 
-## Data quality and safety
+Status codes: 401 invalid/missing service token; 422 invalid image; 503 configuration/provider unavailable. All outputs require human review, even when fields appear complete. The service must not be exposed directly to mobile/web clients.
 
-- Confirmation screen always required; do not trust extracted fields automatically.
-- Require valid ISO date, valid ISO currency and nonnegative amount, nulls for unknowns.
-- The provided category must exist in the backend's allowed category catalogue.
-- Detect potential duplicate between scanned receipt and existing EasyPay payment (backend responsibility).
-- Do not claim confidence 0.94 from an uncalibrated LLM. Use null until a measured confidence estimator exists.
-- Avoid sending personal financial data through consumer/free hosted API plans without evaluating provider data usage terms and consent.
+## Data quality and deployment requirements
 
-## Evaluation plan
-
-Evaluate 30–50 consenting/redacted/synthetic Egyptian receipts: Arabic only, English only, bilingual, distorted/faded, and unusual layouts. Measure exact total accuracy, currency/date extraction, merchant recognition, category accuracy, median/p95 latency and cost. Log errors without logging images or sensitive content.
-
-## API design status
-
-`POST /v1/receipts/extract` is a prototype accepting a file and a JSON array of category names; this is **not** the final authenticated service contract. Coordinate with backend to provide trusted category IDs and persist only reviewed outputs.
+- Never invent missing fields; return null.
+- Only allow names from the server-managed category catalog.
+- Do not assign an unmeasured probability as model confidence.
+- Avoid saving or logging sensitive receipt contents.
+- Evaluate Arabic, English, and mixed receipts for amount/date/currency correctness.
+- Distinguish receipts from refunds and credit notes before monthly aggregation.
+- Add deployment-level TLS, rate limiting, monitoring and restricted networking.
+- In the backend integration, replace static category configuration with a trusted catalog source and confirm that category names map to IDs.
