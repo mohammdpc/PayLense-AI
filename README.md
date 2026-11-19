@@ -1,16 +1,42 @@
 # PayLense AI — EasyPay AI Service
 
-Minimal Python service for **receipt metadata extraction and expense category suggestions**. This is a prototype: no receipt itemization, financial transaction execution, persistence, or end-user authentication.
+Receipt image understanding and category suggestions for the EasyPay application. This is the actual AI service, developed and tested incrementally. It does **not** initiate transactions or save expenses. The EasyPay backend owns authentication of end users, category IDs, receipt confirmation, duplicate detection, persistence, and monthly report calculations.
 
-## Expected output
+## Setup (Python 3.11+)
+
+```powershell
+python -m pip install -r requirements-dev.txt
+Copy-Item .env.example .env
+# Edit .env: set GEMINI_API_KEY, SERVICE_API_KEY, and CATEGORIES_JSON.
+python -m uvicorn app.main:app --reload
+python -m pytest -q
+```
+
+API documentation: http://127.0.0.1:8000/docs
+
+## Receipt extraction API
+
+`POST /v1/receipts/extract` accepts only **multipart/form-data** with the `image` file. The trusted EasyPay backend must send the `X-Service-Token` header matching `SERVICE_API_KEY`. Set a long random token in your local `.env`, which is ignored by Git. **Do not ship this service token to browsers or mobile apps.** The AI service must be network-restricted to the backend in deployment, use TLS, and apply gateway rate limiting.
+
+For local Swagger testing, click **Authorize** if available or supply `X-Service-Token` in the endpoint's header field, upload the image, and Execute. There is **no categories form field** anymore.
+
+Example PowerShell call:
+
+```powershell
+curl.exe -X POST "http://127.0.0.1:8000/v1/receipts/extract" -H "X-Service-Token: YOUR_LOCAL_SERVICE_TOKEN" -F "image=@C:\path\receipt.jpg"
+```
+
+The category names are read from the server-controlled `CATEGORIES_JSON` setting. For now copy the exact approved values from EasyPay's database `Categories` table; before backend deployment, replace the static configuration source with an authenticated backend category-catalog adapter, preserving this API contract. Invalid/missing catalog configuration fails closed (503).
+
+Example response (illustrative):
 
 ```json
 {
   "extraction": {
-    "merchant": "Carrefour",
-    "total": 850,
+    "merchant": "METRO",
+    "total": 373.99,
     "currency": "EGP",
-    "date": "2026-11-01",
+    "date": "2021-09-17",
     "suggested_category": "Groceries",
     "confidence": null
   },
@@ -19,50 +45,18 @@ Minimal Python service for **receipt metadata extraction and expense category su
 }
 ```
 
-`confidence` is intentionally null: an LLM's self-reported probability is not a calibrated reliability estimate. Users must review and confirm extracted values before storing expenses.
+Unknown data should be null; the LLM is not permitted to invent confidence scores. The user **must review extracted information** before EasyPay records spending. For refunds or credit notes, the backend must identify and reconcile the document type before including it in monthly spending reports.
 
-## Quick start (Python 3.11+)
+## Project boundaries
 
-```bash
-python -m venv .venv
-# Windows PowerShell: .venv\\Scripts\\Activate.ps1
-# Linux/macOS: source .venv/bin/activate
-pip install -r requirements-dev.txt
-cp .env.example .env    # On PowerShell: Copy-Item .env.example .env
-# Add your Gemini API key to your LOCAL .env (never commit it).
-uvicorn app.main:app --reload
-pytest -q
-```
+- `app/api/`: authenticated HTTP upload boundary and input validation
+- `app/core/`: server configuration and secrets
+- `app/models/`: strict extraction contracts
+- `app/services/`: Gemini integration, prompt and structured parsing
+- `app/utils/`: image validation and normalization
+- `tests/`: automated unit and HTTP contract tests (no real Gemini requests)
+- `docs/`: integration and evaluation constraints
 
-API docs: http://127.0.0.1:8000/docs
+## Operational requirements
 
-Test without API key: `GET /health`. A real key is required for `/v1/receipts/extract`.
-
-Example request:
-
-```bash
-curl -X POST http://127.0.0.1:8000/v1/receipts/extract \
-  -F 'image=@sample-receipt.jpg' \
-  -F 'categories=["Groceries","Transport","Bills","Shopping","Other"]'
-```
-
-## Architecture
-
-- `app/api/`: HTTP boundary, basic input validation
-- `app/core/`: configuration and secrets read from environment
-- `app/models/`: strict Pydantic extraction contracts
-- `app/services/`: Gemini adapter and prompt
-- `app/utils/`: image validation, normalization, metadata removal
-- `tests/`: isolated tests that do not invoke Gemini
-- `docs/`: integration decisions and limitations
-
-## Before production / backend integration
-
-- Replace caller-provided categories with authenticated, backend-managed `Categories` records and IDs. **Never trust arbitrary categories submitted by an untrusted client.**
-- Restrict endpoint access to authenticated backend services (no public upload endpoint).
-- Confirm consent/privacy terms before sending financial documents to a hosted provider; use synthetic/redacted receipts during development.
-- Add rate limiting, cost controls, request IDs and metrics, and secure short-term handling of uploads.
-- Prevent duplicate expense counting when a receipt corresponds to a payment already recorded in EasyPay.
-- Resolve uncertain amount/date/currency and enforce user confirmation before committing any expense.
-- Change `GEMINI_MODEL` if your account has access to a different supported model; model availability and quotas change.
-- Evaluate accuracy on Arabic, English, and bilingual receipts; compare against dedicated OCR providers.
+Protect the service using private networking, TLS, centrally managed secrets and API-gateway rate limits. Do not log receipt contents or service tokens. Explicitly review data-processing terms and obtain appropriate consent before transmitting financial documents to hosted providers. Evaluate extraction on a multilingual, representative receipt dataset before claiming production accuracy. A live Gemini call requires a valid API key and a model available to your account.
