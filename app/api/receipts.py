@@ -1,10 +1,13 @@
-"""Authenticated receipt extraction; category values are controlled by the service."""
+"""Authenticated backend-to-AI API. No category storage, accounts, or reports."""
 import hmac
 import logging
-from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
 
 from app.core.config import Settings, get_settings
 from app.models.receipt import ReceiptResult
+from app.services.category_provider import (
+    BackendProvidedCategoryProvider, CategoryCatalogError, CategoryProvider,
+)
 from app.services.receipt_extractor import ReceiptProviderError, extract_receipt
 from app.utils.images import InvalidReceiptImage, normalize_receipt_image
 
@@ -23,22 +26,26 @@ def require_service_auth(
     return settings
 
 
+def get_category_provider() -> CategoryProvider:
+    return BackendProvidedCategoryProvider()
+
+
 @router.post("/extract", response_model=ReceiptResult)
 async def extract(
     image: UploadFile = File(...),
+    categories: str = Form(..., description='Backend-authorized JSON array: [{"id":1,"name":"Groceries"}]'),
     settings: Settings = Depends(require_service_auth),
+    category_provider: CategoryProvider = Depends(get_category_provider),
 ) -> ReceiptResult:
-    """Only the uploaded receipt is user input. Categories come from trusted configuration."""
+    """Only a trusted authenticated backend may supply the user's allowed category IDs."""
     try:
         try:
-            categories = settings.allowed_categories()
-        except ValueError as exc:
-            logger.error("Receipt category catalog is not configured correctly")
-            raise HTTPException(status_code=503, detail="Category catalog unavailable") from exc
-
+            catalog = category_provider.resolve(categories)
+        except CategoryCatalogError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         raw = await image.read(settings.max_upload_bytes + 1)
         normalized, mime = normalize_receipt_image(raw, settings.max_upload_bytes)
-        return extract_receipt(normalized, mime, categories, settings)
+        return extract_receipt(normalized, mime, catalog, settings)
     except InvalidReceiptImage as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ReceiptProviderError as exc:
