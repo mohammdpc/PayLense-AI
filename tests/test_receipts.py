@@ -1,91 +1,104 @@
-"""HTTP regression tests without sending photos or Gemini keys to a hosted service."""
+import json
 from io import BytesIO
-from unittest.mock import patch
 from PIL import Image
 from fastapi.testclient import TestClient
-from app.core.config import get_settings
-from app.core.database import initialize_database
+from app.core.config import Settings, get_settings
 from app.main import app
 from app.models.receipt import ReceiptExtraction, ReceiptResult
+from app.services.receipt_extractor import extraction_prompt
+from app.utils.images import InvalidReceiptImage, normalize_receipt_image
 
 
-def test_complete_receipt_flow(tmp_path, monkeypatch):
-    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "receipts.db"))
-    get_settings.cache_clear()
-    initialize_database()
-    image = BytesIO()
-    Image.new("RGB", (40, 40), "white").save(image, "JPEG")
+def make_settings(**overrides):
+    values = dict(service_api_key="test-service-secret", categories_json='["Groceries","Shopping"]')
+    values.update(overrides)
+    return Settings(_env_file=None, **values)
 
-    def fake_gemini(*args):
+
+def test_receipt_model_fields():
+    receipt = ReceiptExtraction(merchant="Carrefour", total="850", currency="EGP", date="2026-11-01", suggested_category="Groceries")
+    assert receipt.confidence is None
+    assert str(receipt.total) == "850"
+
+
+def test_prompt_categories():
+    assert '"Groceries"' in extraction_prompt(["Groceries", "Shopping"])
+
+
+def test_image_normalization():
+    original = BytesIO()
+    Image.new("RGB", (30, 30), "white").save(original, format="PNG")
+    data, mime = normalize_receipt_image(original.getvalue(), 100_000)
+    assert mime == "image/jpeg"
+    assert data.startswith(b"\xff\xd8")
+
+
+def test_invalid_image():
+    try:
+        normalize_receipt_image(b"not an image", 100_000)
+    except InvalidReceiptImage:
+        return
+    raise AssertionError("Expected invalid image")
+
+
+def test_health():
+    assert TestClient(app).get("/health").json() == {"status": "ok"}
+
+
+def test_category_config_rejects_bad_json():
+    for value in ("grocieres", "[]", '["Groceries","Groceries"]', '{"id": 1}'):
+        try:
+            make_settings(categories_json=value).allowed_categories()
+        except ValueError:
+            continue
+        raise AssertionError(f"Invalid catalog unexpectedly accepted: {value}")
+
+
+def test_requires_auth():
+    app.dependency_overrides[get_settings] = lambda: make_settings()
+    try:
+        response = TestClient(app).post("/v1/receipts/extract")
+        assert response.status_code == 401
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_invalid_upload_no_provider_call():
+    app.dependency_overrides[get_settings] = lambda: make_settings()
+    try:
+        response = TestClient(app).post(
+            "/v1/receipts/extract",
+            headers={"X-Service-Token": "test-service-secret"},
+            files={"image": ("receipt.png", b"invalid", "image/png")},
+        )
+        assert response.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_valid_upload_uses_server_categories(monkeypatch):
+    captured = {}
+
+    def fake_extract(image, mime, categories, settings):
+        captured["categories"] = categories
         return ReceiptResult(extraction=ReceiptExtraction(
-            merchant="Metro", total="373.99", currency="EGP", date="2021-09-17",
-            suggested_category="Groceries", document_type="receipt",
+            merchant="METRO", total="373.99", currency="EGP", date="2021-09-17",
+            suggested_category="Groceries", confidence=None,
         ))
 
-    with patch("app.api.receipts.extract_receipt", side_effect=fake_gemini):
-        with TestClient(app) as client:
-            registration = client.post("/v1/auth/register",
-                json={"email": "user@example.com", "password": "correct-password-123"})
-            assert registration.status_code == 201, registration.text
-            token = registration.json()["access_token"]
-            headers = {"Authorization": "Bearer " + token}
-            categories = client.get("/v1/categories", headers=headers).json()
-            grocery = next(c["id"] for c in categories if c["name"] == "Groceries")
-            added = client.post("/v1/categories", headers=headers, json={"name": "My Hobby"})
-            assert added.status_code == 201, added.text
-            scanned = client.post("/v1/receipts/extract", headers=headers,
-                files={"image": ("test.jpg", image.getvalue(), "image/jpeg")})
-            assert scanned.status_code == 200, scanned.text
-            rid = scanned.json()["id"]
-            assert scanned.json()["status"] == "pending_review"
-            assert client.get("/v1/reports/monthly?month=2021-09", headers=headers).json()["total_spent"] == "0.00"
-            confirmed = client.post(f"/v1/receipts/{rid}/confirm", headers=headers, json={
-                "merchant": "Metro", "total": "373.99", "currency": "EGP",
-                "date": "2021-09-17", "category_id": grocery,
-                "document_type": "receipt", "payment_confirmed": True,
-            })
-            assert confirmed.status_code == 200, confirmed.text
-            assert confirmed.json()["status"] == "confirmed"
-            report = client.get("/v1/reports/monthly?month=2021-09", headers=headers)
-            assert report.json()["total_spent"] == "373.99"
-            archived = client.delete(f"/v1/categories/{grocery}", headers=headers)
-            assert archived.status_code == 200
-            assert client.get("/v1/reports/monthly?month=2021-09", headers=headers).json()["total_spent"] == "373.99"
-    get_settings.cache_clear()
-
-
-def test_missing_auth(tmp_path, monkeypatch):
-    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "auth.db"))
-    get_settings.cache_clear()
-    with TestClient(app) as client:
-        assert client.get("/v1/categories").status_code == 401
-        assert client.get("/health").json() == {"status": "ok"}
-    get_settings.cache_clear()
-
-
-def test_foreign_rate_failure_is_not_reported(tmp_path, monkeypatch):
-    from app.services.forex import ExchangeRateUnavailable
-    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "fx.db"))
-    get_settings.cache_clear()
-    initialize_database()
-    with TestClient(app) as client:
-        token = client.post("/v1/auth/register",
-            json={"email": "fx@example.com", "password": "correct-password-123"}).json()["access_token"]
-        headers = {"Authorization": f"Bearer {token}"}
-        from app.core.database import db
-        with db() as connection:
-            cursor = connection.execute(
-                "INSERT INTO receipts(user_id,image_hash,review_status) VALUES(?,?,?)",
-                (1, "dummy", "pending_review"),
-            )
-            receipt_id = cursor.lastrowid
-            cat = connection.execute("SELECT id FROM categories WHERE user_id=1 LIMIT 1").fetchone()[0]
-        with patch("app.api.receipts.historical_egp_rate", side_effect=ExchangeRateUnavailable):
-            result = client.post(f"/v1/receipts/{receipt_id}/confirm", headers=headers, json={
-                "merchant": "Store", "total": "10.00", "currency": "USD", "date": "2021-09-17",
-                "category_id": cat, "document_type": "receipt", "payment_confirmed": True,
-            })
-        assert result.status_code == 200, result.text
-        assert result.json()["status"] == "pending_conversion"
-        assert client.get("/v1/reports/monthly?month=2021-09", headers=headers).json()["total_spent"] == "0.00"
-    get_settings.cache_clear()
+    monkeypatch.setattr("app.api.receipts.extract_receipt", fake_extract)
+    pic = BytesIO()
+    Image.new("RGB", (30, 30), "white").save(pic, format="JPEG")
+    app.dependency_overrides[get_settings] = lambda: make_settings()
+    try:
+        response = TestClient(app).post(
+            "/v1/receipts/extract",
+            headers={"X-Service-Token": "test-service-secret"},
+            files={"image": ("receipt.jpg", pic.getvalue(), "image/jpeg")},
+        )
+        assert response.status_code == 200, response.text
+        assert captured["categories"] == ["Groceries", "Shopping"]
+        assert response.json()["extraction"]["suggested_category"] == "Groceries"
+        assert response.json()["requires_review"] is True
+    finally:
+        app.dependency_overrides.clear()

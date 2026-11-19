@@ -1,4 +1,4 @@
-# Credentials and configuration
+# Secrets
 .env
 .env.*
 !.env.example
@@ -19,19 +19,14 @@ htmlcov/
 dist/
 build/
 
-# Persistent user data and sensitive receipts
-*.db
-*.db-shm
-*.db-wal
-*.sqlite
-*.sqlite3
+# Local/private receipt data and model artifacts
 .data/
 data/private/
 uploads/
 outputs/
 *.log
 
-# IDE / OS
+# IDE and OS
 .vscode/
 .idea/
 .DS_Store
