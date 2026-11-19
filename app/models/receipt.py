@@ -1,18 +1,20 @@
-"""Provisional OCR contract; final category IDs must be agreed with backend."""
+"""Receipt extraction schema. Model guesses cannot become financial facts without review."""
 from datetime import date as Date
 from decimal import Decimal
+from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
+
+DocumentType = Literal["receipt", "invoice", "refund", "credit_note", "quotation", "unknown"]
 
 
 class ReceiptExtraction(BaseModel):
     model_config = ConfigDict(extra="forbid")
-
-    merchant: str | None = Field(default=None, description="Merchant printed on receipt; null if unreadable")
-    total: Decimal | None = Field(default=None, ge=0, description="Grand total, not subtotal")
+    merchant: str | None = None
+    total: Decimal | None = Field(default=None, ge=0)
     currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
     date: Date | None = None
     suggested_category: str | None = None
-    # Uncalibrated LLM confidence must not be invented.
+    document_type: DocumentType = "unknown"
     confidence: float | None = Field(default=None, ge=0, le=1)
 
 
