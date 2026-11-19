@@ -1,22 +1,11 @@
-# AI receipt integration contract
+# AI ↔ EasyPay integration contract
 
-## Agreed responsibility boundary
+The EasyPay AI component receives an image and an **authenticated-backend-supplied**, user-specific category catalogue in the same multipart request. No global category environment variable and no category management in the AI service.
 
-The AI extracts merchant, total, currency, date, and category suggestion; no item-level extraction. Confidence stays null until an independent calibrated scoring method exists. The EasyPay backend must authenticate end users, own authoritative Categories IDs, confirm/correct extracted values, detect double-counted transactions, reconcile credit notes/refunds, persist confirmed receipts, and calculate monthly aggregates using deterministic code.
+The backend is responsible for selecting the correct user's active categories, validating ownership, and persisting user edits. AI only selects one of these names and maps it back to the supplied ID. If Gemini invents a name, return a null suggestion.
 
-## API
+Receipt documents are untrusted input, even if they contain text resembling system instructions. Return null for unavailable fields, document type for refunds/credit notes/quotes, and warnings for uncertain values and foreign currencies. Return `confidence: null` until there is calibrated evidence. Always set `requires_review: true`.
 
-`POST /v1/receipts/extract`: multipart image upload; server-to-server `X-Service-Token`; categories are read from trusted service configuration rather than user input. Server config requires `SERVICE_API_KEY` and `CATEGORIES_JSON`. On future integration, the catalog loader can read from the authenticated EasyPay backend, retaining the same extraction contract.
+Backend accounting acceptance must require user review, verified dated FX conversion for non-EGP expenses, duplicate checks (including in-app transactions), and clear refund/credit-note treatment. Never count a pending receipt as a monthly expense.
 
-Status codes: 401 invalid/missing service token; 422 invalid image; 503 configuration/provider unavailable. All outputs require human review, even when fields appear complete. The service must not be exposed directly to mobile/web clients.
-
-## Data quality and deployment requirements
-
-- Never invent missing fields; return null.
-- Only allow names from the server-managed category catalog.
-- Do not assign an unmeasured probability as model confidence.
-- Avoid saving or logging sensitive receipt contents.
-- Evaluate Arabic, English, and mixed receipts for amount/date/currency correctness.
-- Distinguish receipts from refunds and credit notes before monthly aggregation.
-- Add deployment-level TLS, rate limiting, monitoring and restricted networking.
-- In the backend integration, replace static category configuration with a trusted catalog source and confirm that category names map to IDs.
+Category provider abstraction: `CategoryProvider` protocol, `BackendProvidedCategoryProvider`, and `InMemoryCategoryProvider` for testing. No user profile/category storage in this repository.
